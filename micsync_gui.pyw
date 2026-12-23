@@ -51,6 +51,8 @@ class App:
         self.root = root
         self.files = []          # Paths, in list order
         self.reference = None    # one of self.files
+        self.session = None      # Audition session the files came from, if any
+        self.pending = []        # sessions dropped before the engine had loaded
         self.worker = None
         self.cancel = threading.Event()
         self.events = queue.Queue()
@@ -64,9 +66,9 @@ class App:
         root.rowconfigure(6, weight=2)
         pad = dict(padx=10, pady=4)
 
-        hint = ("Drag the WAV files (or the folder) of one take here, or use the buttons."
-                if HAVE_DND else "Add the WAV files of one take with the buttons below.")
-        ttk.Label(root, text=hint + " Double-click a file to make it the reference.").grid(
+        hint = ("Drag one take's WAV files, folder or Audition session (.sesx) here, or use the buttons."
+                if HAVE_DND else "Add one take's WAV files or Audition session (.sesx) with the buttons below.")
+        ttk.Label(root, text=hint + "\nDouble-click a file to make it the reference.").grid(
             row=0, column=0, sticky="w", padx=10, pady=(10, 2))
 
         # ---- file list
@@ -116,6 +118,9 @@ class App:
         self.out_entry.grid(row=1, column=1, sticky="ew", pady=4)
         self.out_browse = ttk.Button(out, text="Browse...", command=self.pick_out_dir)
         self.out_browse.grid(row=1, column=2, padx=8, pady=4)
+
+        self.session_text = tk.StringVar()
+        ttk.Label(out, textvariable=self.session_text).grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 4))
 
         # ---- options
         opts = ttk.Frame(root)
@@ -178,6 +183,12 @@ class App:
 
     def add_paths(self, paths):
         """Add files and/or folders. A folder adds its WAV files, except ones already ending in -synced."""
+        if self.running():
+            return
+        sessions = [p for p in map(Path, paths) if p.suffix.lower() == ".sesx"]
+        if sessions:
+            self.add_session(sessions[0])
+            paths = [p for p in paths if Path(p).suffix.lower() != ".sesx"]
         skipped = []
         have = {p.resolve() for p in self.files}
         for raw in paths:
@@ -200,8 +211,25 @@ class App:
         if skipped:
             self.state.set(f"Not WAV files, skipped: {len(skipped)}")
 
+    def add_session(self, path):
+        """Replace the list with the recordings of an Audition session."""
+        if self.engine != "ready":
+            self.pending = [path]
+            return
+        try:
+            session = micsync.Session(path)
+        except micsync.SyncError as e:
+            messagebox.showerror("micsync", str(e))
+            return
+        files = session.recordings(SUFFIX)
+        if len(files) < 2:
+            messagebox.showwarning("micsync", f"Found {len(files)} WAV recording(s) for {path.name}; at least two are needed.\n\n"
+                                              "Keep the session next to its _Recorded folder.")
+            return
+        self.files, self.reference, self.session = files, files[0], session
+
     def pick_files(self):
-        names = filedialog.askopenfilenames(title="Add recordings", filetypes=[("WAV audio", "*.wav"), ("All files", "*.*")])
+        names = filedialog.askopenfilenames(title="Add recordings", filetypes=[("Recordings and sessions", "*.wav *.sesx"), ("All files", "*.*")])
         if names:
             self.add_paths(names)
 
@@ -234,7 +262,8 @@ class App:
         self.refresh()
 
     def clear(self):
-        self.files, self.reference = [], None
+        self.files, self.reference, self.session = [], None, None
+        self.pending = []
         self.refresh()
 
     def refresh(self):
@@ -245,6 +274,7 @@ class App:
             role = "Reference" if p == self.reference else ""
             self.tree.insert("", "end", iid=str(i), values=(role, p.name, str(p.parent)))
         self.tree.selection_set([i for i in keep if self.tree.exists(i)])
+        self.session_text.set(f"A synced copy of the session {self.session.path.name} will be saved too." if self.session else "")
         busy = self.running()
         for w in self.list_buttons + self.opt_boxes:
             w.configure(state="disabled" if busy else "normal")
@@ -297,17 +327,17 @@ class App:
         tracks = [p for p in self.files if p != reference]
         args = SimpleNamespace(interval=1.0, max_offset=1.0, suffix=SUFFIX,
                                steady=not self.follow.get(), no_flip=not self.flip.get())
-        self.last_out = out_dir or reference.parent
+        self.last_out = out_dir or (self.session.path.parent if self.session else reference.parent)
         self.cancel.clear()
         self.set_log("")
         self.bar.configure(value=0)
         self.open_btn.configure(state="disabled")
-        self.worker = threading.Thread(target=self.work, args=(reference, tracks, args, out_dir), daemon=True)
+        self.worker = threading.Thread(target=self.work, args=(reference, tracks, args, out_dir, self.session), daemon=True)
         self.worker.start()
         self.refresh()
         self.state.set("Starting...")
 
-    def work(self, reference, tracks, args, out_dir):
+    def work(self, reference, tracks, args, out_dir, session):
         """Runs in a background thread; talks to the window only through self.events."""
         def check():
             if self.cancel.is_set():
@@ -327,7 +357,7 @@ class App:
             self.events.put(("bar", done))
 
         try:
-            failed = micsync.sync_files(reference, tracks, args, out_dir, say=say, show=show, tick=tick)
+            failed = micsync.sync_files(reference, tracks, args, out_dir, say=say, show=show, tick=tick, session=session)
             self.events.put(("done", (len(tracks) - failed, failed)))
         except Cancelled:
             self.events.put(("cancelled", None))
@@ -355,6 +385,9 @@ class App:
                 elif kind == "engine":
                     self.engine = "ready" if value is None else "failed"
                     self.refresh()
+                    if self.pending and value is None:
+                        waiting, self.pending = self.pending, []
+                        self.add_paths(waiting)
                     if value is not None:
                         messagebox.showerror("micsync", "Could not load micsync.py or one of the libraries it needs:"
                                                         f"\n\n{value}\n\n{LOAD_HELP}")

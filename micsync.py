@@ -13,6 +13,7 @@ Usage:
     python micsync.py                                   every WAV in this folder
     python micsync.py FOLDER                            every WAV in FOLDER
     python micsync.py REFERENCE.wav MIC2.wav MIC3.wav   named files
+    python micsync.py SESSION.sesx                      the takes in an Audition session
     python micsync_gui.pyw                              the same in a window
 
 With no file names, the first WAV in the folder (by name) is the reference
@@ -26,10 +27,13 @@ Needs:  pip install numpy scipy soundfile
 """
 import argparse
 import glob
+import os
 import re
 import sys
 import time
-from pathlib import Path
+import xml.etree.ElementTree as ET
+from pathlib import Path, PureWindowsPath
+from xml.sax.saxutils import escape
 
 import numpy as np
 import soundfile as sf
@@ -282,12 +286,118 @@ def natural_key(path):
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", path.name)]
 
 
+# ---------------------------------------------------------- Audition session
+
+class Session:
+    """An Adobe Audition multitrack session (.sesx).
+
+    Reads which WAV files are on which tracks, and writes a copy that uses the
+    synced files instead. Only file paths and matching clip names are edited, as
+    text, so levels, effects and everything else stay byte for byte the same.
+    The original session is never changed."""
+
+    TAG = r"<%s\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*>"
+
+    def __init__(self, path):
+        self.path = Path(path)
+        try:
+            self.text = self.path.read_bytes().decode("utf-8")
+            root = ET.fromstring(self.text.encode("utf-8"))
+        except (OSError, UnicodeDecodeError, ET.ParseError) as e:
+            raise SyncError(f"Could not read the session {self.path.name}: {e}") from e
+        if root.tag != "sesx":
+            raise SyncError(f"{self.path.name} is not an Audition session.")
+        self.files = {}    # file id -> path on this computer, or None if it cannot be found
+        for f in root.iterfind("files/file"):
+            self.files[f.get("id")] = self._locate(f.get("relativePath"), f.get("absolutePath"))
+        self.clips = []    # (track name, file id, start, source in, source out), in track order
+        for track in root.iterfind("session/tracks/audioTrack"):
+            name = track.findtext("trackParameters/name") or "?"
+            for c in track.iterfind("audioClip"):
+                start, src_in, src_out = (int(float(c.get(k) or 0)) for k in ("startPoint", "sourceInPoint", "sourceOutPoint"))
+                self.clips.append((name, c.get("fileID"), start, src_in, src_out))
+
+    def _locate(self, relative, absolute):
+        """The relative path wins, so a session that was moved with its audio still works."""
+        names = [self.path.parent / relative.replace("\\", "/")] if relative else []
+        names += [Path(absolute), self.path.parent / PureWindowsPath(absolute).name] if absolute else []
+        return next((p for p in names if p.is_file()), None)
+
+    def recordings(self, suffix):
+        """The WAV files used on the tracks, in track order, without already-synced ones."""
+        out = []
+        for _, fid, *_ in self.clips:
+            p = self.files.get(fid)
+            if p and p.suffix.lower() == ".wav" and not p.stem.endswith(f"-{suffix}") and p not in out:
+                out.append(p)
+        return out
+
+    def write_synced(self, reference, synced, n_out, suffix, out_dir=None):
+        """Write the copy. synced maps original path -> synced path. Returns (new path, notes)."""
+        folder = Path(out_dir) if out_dir else self.path.parent
+        new = folder / f"{self.path.stem}-{suffix}.sesx"
+        n = 2
+        while new.exists():  # never overwrite: an earlier copy may hold the user's edits
+            new = folder / f"{self.path.stem}-{suffix} ({n}).sesx"
+            n += 1
+        synced = {Path(a).resolve(): Path(b) for a, b in synced.items()}
+        swapped = {fid: synced[p.resolve()] for fid, p in self.files.items() if p and p.resolve() in synced}
+
+        def attr(tag, name, value=None):
+            """Read an attribute, or return the tag with it replaced."""
+            m = re.search(rf"(\s{name}=)(\"[^\"]*\"|'[^']*')", tag)
+            if value is None:
+                return m.group(2)[1:-1] if m else None
+            return tag[:m.start(2)] + '"' + escape(value, {'"': "&quot;"}) + '"' + tag[m.end(2):] if m else tag
+
+        def fix_file(m):
+            tag, p = m.group(0), self.files.get(attr(m.group(0), "id"))
+            if p is None:
+                return tag
+            p = Path(os.path.abspath(swapped.get(attr(tag, "id"), p)))
+            try:
+                relative = Path(os.path.relpath(p, os.path.abspath(folder))).as_posix()
+            except ValueError:  # on another drive
+                relative = p.as_posix()
+            return attr(attr(tag, "absolutePath", str(p)), "relativePath", relative)
+
+        def fix_clip(m):
+            tag, fid = m.group(0), attr(m.group(0), "fileID")
+            if fid in swapped and attr(tag, "name") == escape(self.files[fid].stem, {'"': "&quot;"}):
+                return attr(tag, "name", swapped[fid].stem)
+            return tag
+
+        cut = self.text.rindex("<files>")
+        body = re.sub(self.TAG % "audioClip", fix_clip, self.text[:cut])
+        new.write_bytes((body + re.sub(self.TAG % "file", fix_file, self.text[cut:])).encode("utf-8"))
+
+        notes = []
+        ref_at = {start - src_in for _, fid, start, src_in, _ in self.clips
+                  if self.files.get(fid) and self.files[fid].resolve() == Path(reference).resolve()}
+        for name in dict.fromkeys(c[0] for c in self.clips):
+            mine = [c for c in self.clips if c[0] == name and c[1] in swapped]
+            if ref_at and any(start - src_in not in ref_at for _, _, start, src_in, _ in mine):
+                notes.append(f"  NOTE: a clip on {name} had been moved relative to the reference. It is still moved by that"
+                             "\n        amount; if that was a manual sync, line it up with the reference again.")
+            if any(src_out > n_out for *_, src_out in mine):
+                notes.append(f"  NOTE: a clip on {name} runs past the end of the reference recording; check its end.")
+        return new, notes
+
+
 def pick_files(args):
     """Work out the reference and the other tracks from the command line.
-    Returns (reference, tracks, ignored, folder or None).
+    Returns (reference, tracks, ignored, folder or None, Session or None).
     Files found by folder mode or a wildcard are dropped if they already end in
     -<suffix>; a file named explicitly is always used as given."""
     given, folder = list(args.files), None
+    if any(p.suffix.lower() == ".sesx" for p in given):
+        if len(given) > 1:
+            sys.exit("Give one .sesx session on its own; the tracks are read from it.")
+        session = Session(given[0])
+        files = session.recordings(args.suffix)
+        if len(files) < 2:
+            sys.exit(f"Need at least two WAV recordings in {given[0].name}, but found {len(files)}.")
+        return files[0], files[1:], [], None, session
     found = []  # (path, named explicitly?)
     if not given or (len(given) == 1 and given[0].is_dir()):
         folder = given[0] if given else Path(".")
@@ -316,7 +426,7 @@ def pick_files(args):
         where = f"in {folder.resolve()}" if folder is not None else "on the command line"
         sys.exit(f"Need a reference and at least one other WAV file, but found {len(files)} {where}"
                  + (f" (not counting {len(ignored)} already ending in -{args.suffix})." if ignored else "."))
-    return files[0], files[1:], ignored, folder
+    return files[0], files[1:], ignored, folder, None
 
 
 def sync_track(path, out_path, ref_a, n_out, sr, table, k, args, show=status, tick=None):
@@ -395,7 +505,7 @@ def sync_track(path, out_path, ref_a, n_out, sr, table, k, args, show=status, ti
     return True, rep
 
 
-def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, tick=None):
+def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, tick=None, session=None):
     """Sync `tracks` to `reference` and write the report. Returns how many tracks were skipped.
 
     args     needs .interval, .max_offset, .suffix, .steady and .no_flip
@@ -403,6 +513,7 @@ def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, ti
     say      called with each block of report text as it is ready
     show     called with a short progress message ("" clears it)
     tick     called with overall progress, 0..1
+    session  a Session; also writes a copy of it that uses the synced files
     Raises SyncError if the reference cannot be used."""
     reference, tracks = Path(reference), [Path(p) for p in tracks]
     out_dir = Path(out_dir) if out_dir else None
@@ -433,7 +544,7 @@ def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, ti
     lines = [f"Reference: {reference.name}  ({sr} Hz, {info.subtype}, {mmss(n_out, sr)})", ""]
     say(lines[0])
     inputs = {p.resolve() for p in [reference, *tracks]}
-    written, failed = set(), 0
+    written, synced, failed = set(), {}, 0
     for i, path in enumerate(tracks):
         say(f"\n{path.name}")
         out_path = (out_dir or path.parent) / f"{path.stem}-{args.suffix}{path.suffix}"
@@ -452,9 +563,20 @@ def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, ti
         show("")
         if ok:
             written.add(out_path.resolve())
+            synced[path] = out_path
         failed += not ok
         say("\n".join(rep))
         lines += [path.name] + rep + [""]
+    if session and synced:
+        try:
+            new, notes = session.write_synced(reference, synced, n_out, args.suffix, out_dir)
+            rep = [f"Audition session: {new.name}"] + notes
+            if failed:
+                rep.append("  NOTE: skipped tracks still use their original recordings in this session.")
+        except Exception as e:  # the synced audio is already written; do not lose the report
+            rep = [f"Audition session: NOT WRITTEN ({type(e).__name__}: {e})"]
+        say("\n" + "\n".join(rep))
+        lines += rep + [""]
     tick(1.0)
 
     report = (out_dir or reference.parent) / f"{reference.stem}-sync-report.txt"
@@ -468,7 +590,7 @@ def main():
         description="Sync multiple mics of the same voice to a reference mic.",
         epilog="With no files, every WAV in the current folder is used and the first by name is the reference.")
     ap.add_argument("files", type=Path, nargs="*", metavar="FILE",
-                    help="reference mic first, then the other mics; or one folder; or nothing for the current folder")
+                    help="reference mic first, then the other mics; or one folder; or one .sesx session; or nothing for the current folder")
     ap.add_argument("--out", type=Path, metavar="FOLDER", help="write the synced files and report here (default: next to the originals)")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between measurements (default 1)")
     ap.add_argument("--max-offset", type=float, default=1.0, help="largest start offset to search for, seconds (default 1)")
@@ -482,13 +604,18 @@ def main():
         ap.error("--max-offset must be between 0.02 and 60 seconds")
     if not args.suffix:
         ap.error("--suffix cannot be empty")
-    reference, tracks, ignored, folder = pick_files(args)
+    try:
+        reference, tracks, ignored, folder, session = pick_files(args)
+    except SyncError as e:
+        sys.exit(str(e))
+    if session:
+        print(f"Using the recordings in {session.path.name}; the first track is the reference.")
     if folder is not None:
         print(f"Using every WAV in {folder.resolve()}; the first by name is the reference.")
     for p in ignored:
         print(f"Ignoring already-synced file: {p.name}")
     try:
-        failed = sync_files(reference, tracks, args, args.out)
+        failed = sync_files(reference, tracks, args, args.out, session=session)
     except SyncError as e:
         sys.exit(str(e))
     return 1 if failed else 0

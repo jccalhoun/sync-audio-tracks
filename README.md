@@ -40,6 +40,21 @@ On Windows, if the install fails with a permissions error such as `[WinError 2] 
 python -m pip install --user numpy scipy soundfile
 ```
 
+## Starting from an Audition session
+
+Save the multitrack session after recording, before you cut or move anything, then drop the `.sesx` file on the window, or run:
+
+```
+python micsync.py "my take.sesx"
+```
+
+The recordings are found from the session, with the first track as the reference (in the window you can choose another). As well as the `-synced` WAV files you get `my take-synced.sesx`: a copy of your session with the synced files already in place. Your levels, effects and track names are kept.
+
+- Your original session is never changed, and an earlier synced session is never overwritten; the next one is called `my take-synced (2).sesx`.
+- Tracks that couldn't be synced keep their original recordings.
+- Keep the session next to its `_Recorded` folder so the recordings can be found.
+- If you had already cut or moved clips, those edits are kept as they were, so check them. The report says so when a clip had been moved relative to the reference.
+
 ## Using the window
 
 Double-click `micsync_gui.pyw` (keep it in the same folder as `micsync.py`), or run `python micsync_gui.pyw`.

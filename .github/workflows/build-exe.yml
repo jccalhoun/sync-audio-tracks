@@ -44,6 +44,12 @@ jobs:
           ./dist/micsync/micsync.exe "smoke/ref.wav" "smoke/mic 2.wav" --out smoke/out-exe
           python tests/smoke_check.py smoke smoke/out-exe
 
+      - name: Test Audition session support
+        shell: bash
+        run: |
+          python tests/session_check.py session-a/recorded
+          python tests/session_check.py session-b/recorded ./dist/micsync/micsync.exe
+
       - name: Test micsync-gui.exe and time its start
         shell: pwsh
         run: |
