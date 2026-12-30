@@ -52,4 +52,15 @@ run("--out", str(proj / "elsewhere"))
 moved = proj / "elsewhere" / "my take-synced.sesx"
 for fid in ("0", "7"):
     assert (moved.parent / files(moved)[fid].get("relativePath")).is_file()
-print("OK: session copy is correct")
+assert not (proj / "elsewhere" / "ref.wav").exists()
+
+full = proj / "complete set"
+run("--out", str(full), "--copy-reference")
+assert (full / "ref.wav").read_bytes() == (rec / "ref.wav").read_bytes()
+assert files(full / "my take-synced.sesx")["0"].get("relativePath") == "ref.wav"
+assert "already there" in run("--out", str(full), "--copy-reference")
+(full / "ref.wav").write_bytes(b"someone else's file")
+run("--out", str(full), "--copy-reference")
+assert (full / "ref.wav").read_bytes() == b"someone else's file" and (full / "ref (2).wav").is_file()
+assert "not needed" in run("--out", str(rec), "--copy-reference")
+print("OK: session copy and reference copy are correct")

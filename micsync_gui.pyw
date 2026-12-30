@@ -119,8 +119,11 @@ class App:
         self.out_browse = ttk.Button(out, text="Browse...", command=self.pick_out_dir)
         self.out_browse.grid(row=1, column=2, padx=8, pady=4)
 
+        self.copy_ref = tk.BooleanVar(value=True)
+        self.copy_box = ttk.Checkbutton(out, text="Also copy the reference file to this folder", variable=self.copy_ref)
+        self.copy_box.grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 4))
         self.session_text = tk.StringVar()
-        ttk.Label(out, textvariable=self.session_text).grid(row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 4))
+        ttk.Label(out, textvariable=self.session_text).grid(row=3, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 4))
 
         # ---- options
         opts = ttk.Frame(root)
@@ -281,6 +284,7 @@ class App:
         folder = self.out_mode.get() == "folder" and not busy
         self.out_entry.configure(state="normal" if folder else "disabled")
         self.out_browse.configure(state="normal" if folder else "disabled")
+        self.copy_box.configure(state="normal" if folder else "disabled")
         ready = self.engine == "ready"
         self.sync_btn.configure(state="normal" if len(self.files) >= 2 and ready and not busy else "disabled")
         self.cancel_btn.configure(state="normal" if busy else "disabled")
@@ -332,12 +336,13 @@ class App:
         self.set_log("")
         self.bar.configure(value=0)
         self.open_btn.configure(state="disabled")
-        self.worker = threading.Thread(target=self.work, args=(reference, tracks, args, out_dir, self.session), daemon=True)
+        self.worker = threading.Thread(target=self.work, args=(reference, tracks, args, out_dir, self.session, self.copy_ref.get()),
+                                       daemon=True)
         self.worker.start()
         self.refresh()
         self.state.set("Starting...")
 
-    def work(self, reference, tracks, args, out_dir, session):
+    def work(self, reference, tracks, args, out_dir, session, copy_ref):
         """Runs in a background thread; talks to the window only through self.events."""
         def check():
             if self.cancel.is_set():
@@ -357,7 +362,8 @@ class App:
             self.events.put(("bar", done))
 
         try:
-            failed = micsync.sync_files(reference, tracks, args, out_dir, say=say, show=show, tick=tick, session=session)
+            failed = micsync.sync_files(reference, tracks, args, out_dir, say=say, show=show, tick=tick, session=session,
+                                        copy_ref=copy_ref)
             self.events.put(("done", (len(tracks) - failed, failed)))
         except Cancelled:
             self.events.put(("cancelled", None))

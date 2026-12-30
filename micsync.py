@@ -26,9 +26,11 @@ Output (originals are never changed):
 Needs:  pip install numpy scipy soundfile
 """
 import argparse
+import filecmp
 import glob
 import os
 import re
+import shutil
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -505,7 +507,28 @@ def sync_track(path, out_path, ref_a, n_out, sr, table, k, args, show=status, ti
     return True, rep
 
 
-def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, tick=None, session=None):
+def copy_reference(reference, out_dir):
+    """Copy the reference recording into out_dir unchanged. Returns (path there, report line).
+    A different file that already has that name is kept, and the copy gets a number."""
+    dest = out_dir / reference.name
+    if dest.resolve() == reference.resolve():
+        return reference, "Reference copy: not needed, the reference is already in the output folder."
+    n = 2
+    while dest.exists():
+        if filecmp.cmp(reference, dest, shallow=False):
+            return dest, f"Reference copy: {dest.name} (already there)"
+        dest = out_dir / f"{reference.stem} ({n}){reference.suffix}"
+        n += 1
+    try:
+        shutil.copy2(reference, dest)
+    except OSError:
+        dest.unlink(missing_ok=True)  # do not leave half a file behind
+        raise
+    return dest, f"Reference copy: {dest.name}"
+
+
+def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, tick=None, session=None,
+               copy_ref=False):
     """Sync `tracks` to `reference` and write the report. Returns how many tracks were skipped.
 
     args     needs .interval, .max_offset, .suffix, .steady and .no_flip
@@ -513,6 +536,7 @@ def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, ti
     say      called with each block of report text as it is ready
     show     called with a short progress message ("" clears it)
     tick     called with overall progress, 0..1
+    copy_ref with out_dir: also copy the reference recording there, unchanged
     session  a Session; also writes a copy of it that uses the synced files
     Raises SyncError if the reference cannot be used."""
     reference, tracks = Path(reference), [Path(p) for p in tracks]
@@ -567,7 +591,18 @@ def sync_files(reference, tracks, args, out_dir=None, say=print, show=status, ti
         failed += not ok
         say("\n".join(rep))
         lines += [path.name] + rep + [""]
-    if session and synced:
+    any_synced = bool(synced)
+    if copy_ref and out_dir and any_synced:
+        show("Copying the reference...")
+        try:
+            copied, line = copy_reference(reference, out_dir)
+            synced[reference] = copied  # so a session copy uses it too
+        except OSError as e:  # e.g. disk full; the synced files are fine
+            line = f"Reference copy: NOT WRITTEN ({e})"
+        show("")
+        say("\n" + line)
+        lines += [line, ""]
+    if session and any_synced:
         try:
             new, notes = session.write_synced(reference, synced, n_out, args.suffix, out_dir)
             rep = [f"Audition session: {new.name}"] + notes
@@ -592,6 +627,7 @@ def main():
     ap.add_argument("files", type=Path, nargs="*", metavar="FILE",
                     help="reference mic first, then the other mics; or one folder; or one .sesx session; or nothing for the current folder")
     ap.add_argument("--out", type=Path, metavar="FOLDER", help="write the synced files and report here (default: next to the originals)")
+    ap.add_argument("--copy-reference", action="store_true", help="with --out: also copy the reference recording to that folder")
     ap.add_argument("--interval", type=float, default=1.0, help="seconds between measurements (default 1)")
     ap.add_argument("--max-offset", type=float, default=1.0, help="largest start offset to search for, seconds (default 1)")
     ap.add_argument("--suffix", default="synced", help="added to output file names (default: synced)")
@@ -604,6 +640,8 @@ def main():
         ap.error("--max-offset must be between 0.02 and 60 seconds")
     if not args.suffix:
         ap.error("--suffix cannot be empty")
+    if args.copy_reference and not args.out:
+        ap.error("--copy-reference needs --out FOLDER")
     try:
         reference, tracks, ignored, folder, session = pick_files(args)
     except SyncError as e:
@@ -615,7 +653,7 @@ def main():
     for p in ignored:
         print(f"Ignoring already-synced file: {p.name}")
     try:
-        failed = sync_files(reference, tracks, args, args.out, session=session)
+        failed = sync_files(reference, tracks, args, args.out, session=session, copy_ref=args.copy_reference)
     except SyncError as e:
         sys.exit(str(e))
     return 1 if failed else 0
